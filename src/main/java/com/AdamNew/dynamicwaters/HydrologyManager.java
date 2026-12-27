@@ -4012,6 +4012,116 @@ public class HydrologyManager {
         return null;
     }
 
+    static boolean turboWorldReady(net.minecraft.server.level.ServerLevel level) {
+        return RIVER_BED_NOISE != null && globalRandomState == level.getChunkSource().randomState()
+                && WORLD_SEED == level.getSeed() && (Config.dynamicNormalRivers() || Config.ENABLE_watersheds.get());
+    }
+
+    static long turboTerrain(net.minecraft.world.level.LevelHeightAccessor level,
+            net.minecraft.world.level.chunk.ChunkGenerator generator, net.minecraft.world.level.levelgen.RandomState randomState,
+            int x, int z, int spacing, int ground) {
+        final int sea = generator.getSeaLevel();
+        if (turboOcean(x, z, ground, sea, generator, randomState)) return Long.MIN_VALUE;
+        final RiverCarving anchor = turboCarving(x, z, ground, sea, generator, randomState);
+        final long profile = turboProfile(anchor, ground, level);
+        if (profile != Long.MIN_VALUE) return profile;
+        if (spacing <= 1) return Long.MIN_VALUE;
+
+        // A coarse cell can contain a narrow stream without the terrain sample hitting it.
+        // Project from the cell center to the plan, then confirm water at a block in the cell.
+        final int cx = x + spacing / 2, cz = z + spacing / 2;
+        final double reach = spacing * Math.sqrt(0.5);
+        final com.AdamNew.dynamicwaters.river.RiverContext lowland = MainRivers.findNearest(cx, cz, generator, dummyAccessor, randomState);
+        if (lowland != null) {
+            final double radius = flowWaterRadius(lowland.edge(), cx, cz) + reach;
+            if (lowland.distSq() < radius * radius) {
+                final double[] point = TURBO_NEAREST.get();
+                lowland.edge().fractal().nearestPoint(cx, cz, point);
+                final long water = turboWaterNearby(Mth.floor(point[0]), Mth.floor(point[1]), x, z, spacing,
+                        ground, sea, level, generator, randomState);
+                if (water != Long.MIN_VALUE) return water;
+            }
+        }
+        if (Config.ENABLE_watersheds.get()) {
+            final WatershedContext mountain = evaluateWatershedContext(cx, cz, generator, dummyAccessor, randomState, false);
+            final WatershedPath path = mountain.bestPath;
+            if (path != null && mountain.distance < mountain.width + reach) {
+                final WatershedPath.RiverNodeData node = path.getClosestNodeData(cx, cz);
+                final int from = Mth.floor(node.along), to = Math.min(from + 1, path.validNodeCount - 1);
+                final double t = node.along - from;
+                return turboWaterNearby(Mth.floor(Mth.lerp(t, path.segmentsX[from], path.segmentsX[to])),
+                        Mth.floor(Mth.lerp(t, path.segmentsZ[from], path.segmentsZ[to])), x, z, spacing,
+                        ground, sea, level, generator, randomState);
+            }
+        }
+        return Long.MIN_VALUE;
+    }
+
+    private static final ThreadLocal<double[]> TURBO_NEAREST = ThreadLocal.withInitial(() -> new double[2]);
+
+    private static long turboWaterNearby(int sampleX, int sampleZ, int x, int z, int spacing, int ground, int sea,
+            net.minecraft.world.level.LevelHeightAccessor level, net.minecraft.world.level.chunk.ChunkGenerator generator,
+            net.minecraft.world.level.levelgen.RandomState randomState) {
+        sampleX = Mth.clamp(sampleX, x, x + spacing - 1);
+        sampleZ = Mth.clamp(sampleZ, z, z + spacing - 1);
+        if (sampleX == x && sampleZ == z) return Long.MIN_VALUE;
+        final int sampledGround = CoarseHeightField.surfaceAt(sampleX, sampleZ, generator, randomState) - 1;
+        if (turboOcean(sampleX, sampleZ, sampledGround, sea, generator, randomState)) return Long.MIN_VALUE;
+        final RiverCarving carving = turboCarving(sampleX, sampleZ, sampledGround, sea, generator, randomState);
+        final long profile = turboProfile(carving, sampledGround, level);
+        if (profile == Long.MIN_VALUE || (int) profile == Integer.MIN_VALUE) return Long.MIN_VALUE;
+        return packTurboProfile(Math.min(ground, (int) (profile >> 32)), (int) profile);
+    }
+
+    private static long turboProfile(RiverCarving carving, int ground, net.minecraft.world.level.LevelHeightAccessor level) {
+        if (carving == null || !carving.modifies || carving.isPillar) return Long.MIN_VALUE;
+        final boolean wet = holdsWater(carving);
+        // Underground channels and cuts below an intact roof do not change the surface of a height-field LOD.
+        if (Math.max(carving.cavernRoofY, wet ? carving.waterLevel : Integer.MIN_VALUE) < ground
+                && (!carving.isWatershedWall || carving.targetY <= ground)) return Long.MIN_VALUE;
+        if (!carving.isWatershed && carving.targetY > ground + 4) return Long.MIN_VALUE;
+        final int maxY = level.getMaxBuildHeight() - 1;
+        final int floor = Mth.clamp(carving.isWatershed ? carving.targetY : Math.min(ground, carving.targetY),
+                level.getMinBuildHeight() - 1, maxY);
+        final int water = wet ? Math.min(maxY, carving.waterLevel) : Integer.MIN_VALUE;
+        if (floor == ground && water <= floor) return Long.MIN_VALUE;
+        return packTurboProfile(floor, water > floor ? water : Integer.MIN_VALUE);
+    }
+
+    private static long packTurboProfile(int floor, int water) {
+        return ((long) floor << 32) | (water & 0xFFFFFFFFL);
+    }
+
+    private static boolean turboOcean(int x, int z, int ground, int sea,
+            net.minecraft.world.level.chunk.ChunkGenerator generator, net.minecraft.world.level.levelgen.RandomState randomState) {
+        // Worldgen does not sculpt deep ocean (or blacklisted biome) columns.
+        return ground < sea - 4 && isOceanBiome(com.AdamNew.dynamicwaters.terrain.PointMemo.seaBiome(
+                generator, x >> 2, ground >> 2, z >> 2, randomState));
+    }
+
+    private static RiverCarving turboCarving(int x, int z, int ground, int sea,
+            net.minecraft.world.level.chunk.ChunkGenerator generator, net.minecraft.world.level.levelgen.RandomState randomState) {
+        MainRivers.buildForNearest(x, z, generator, dummyAccessor, randomState);
+        if (MainRivers.riversAt(x, z).isEmpty() && !turboWatershedNear(x, z, generator, randomState)) return null;
+        return calculateRiverCarving(x, z, ground, sea, generator, dummyAccessor, randomState);
+    }
+
+    private static boolean turboWatershedNear(int x, int z, net.minecraft.world.level.chunk.ChunkGenerator generator,
+            net.minecraft.world.level.levelgen.RandomState randomState) {
+        if (!Config.ENABLE_watersheds.get()) return false;
+        final int rx = Math.floorDiv(x, WATERSHED_REGION_SIZE), rz = Math.floorDiv(z, WATERSHED_REGION_SIZE);
+        for (int dx = -WATERSHED_SCAN_RADIUS; dx <= WATERSHED_SCAN_RADIUS; dx++) {
+            for (int dz = -WATERSHED_SCAN_RADIUS; dz <= WATERSHED_SCAN_RADIUS; dz++) {
+                final WatershedRegionData region = getWatershedRegion(rx + dx, rz + dz, generator, dummyAccessor, randomState);
+                if (!region.grid.getPathsNear(x, z, rx + dx, rz + dz).isEmpty()) return true;
+                for (WatershedLake lake : region.lakes) {
+                    if (lake.near(x, z, LakeHollows.LAKE_HOLLOW_REACH)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static RiverCarving lowlandCut(double x, double z, int ground, int seaLevel,
             net.minecraft.world.level.chunk.ChunkGenerator generator,
             net.minecraft.world.level.levelgen.RandomState randomState) {

@@ -1,6 +1,7 @@
 package com.AdamNew.dynamicwaters;
 
 import java.lang.reflect.Field;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -60,13 +61,38 @@ public final class DistantHorizonsCompat {
         return last.water;
     }
 
-    private static boolean on(Object[] params) {
-        if (params.length == 0) return false;
+    /**
+     * Whether Turbo can sample this level's initialized hydrology. Check once per tile.
+     * A client-side seed preview does not have the world's Dynamic Waters settings or plan.
+     */
+    public static boolean turboEnabled(Level level) {
+        return level instanceof ServerLevel server && riversEnabled(level) && HydrologyManager.turboWorldReady(server);
+    }
+
+    /**
+     * Samples Turbo's noise-only column at world block coordinates after {@link #turboEnabled(Level)}.
+     * {@code highestSolidY} is inclusive. The high 32 bits give the adjusted inclusive ground Y and the low 32 bits
+     * give the inclusive water Y, or {@link Integer#MIN_VALUE} for a dry bank. {@link Long#MIN_VALUE} leaves the
+     * column as-is. Coarser cells extend from ({@code x}, {@code z}) toward increasing coordinates.
+     */
+    public static long turboTerrainColumn(Level level, ChunkGenerator generator, RandomState randomState,
+            int x, int z, int spacing, int highestSolidY) {
+        if (generator != HydrologyManager.getGlobalGenerator() || randomState != HydrologyManager.getGlobalRandomState()) {
+            return Long.MIN_VALUE;
+        }
+        return HydrologyManager.turboTerrain(level, generator, randomState, x, z, spacing, highestSolidY);
+    }
+
+    private static boolean riversEnabled(Level level) {
         try {
-            if (!Config.DISTANT_HORIZONS_RIVERS.get() || !HydrologyManager.riversIn((Level) params[0])) return false;
+            return Config.DISTANT_HORIZONS_RIVERS.get() && HydrologyManager.riversIn(level);
         } catch (IllegalStateException notLoadedYet) {
             return false;
         }
+    }
+
+    private static boolean on(Object[] params) {
+        if (params.length == 0 || !riversEnabled((Level) params[0])) return false;
         if (!announced) {
             announced = true;
             LOG.info("Dynamic Waters: Distant Horizons found, its far land gets the rivers and lakes too.");
